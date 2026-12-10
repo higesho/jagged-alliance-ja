@@ -13,10 +13,11 @@ GOG.com で販売されている版を対象に、第1作から順に日本語�
 | 作品 | 状態 | ダウンロード |
 |---|---|---|
 | ジャグド・アライアンス（Jagged Alliance） | 公開中 | [JaggedAlliance_JP.zip](https://github.com/higesho/jagged-alliance-ja/releases/tag/ja1-v1.0) |
+| ジャグド・アライアンス デッドリーゲーム（Jagged Alliance: Deadly Games） | 公開中 | [JaggedAllianceDG_JP.zip](https://github.com/higesho/jagged-alliance-ja/releases/tag/dg-v1.0) |
 
 ## 入れ方
 
-1. `JaggedAlliance_JP.zip` の中身を、ゲームのフォルダ（`JA.EXE` があるフォルダ）にそのまま展開します。
+1. zip（第1作は `JaggedAlliance_JP.zip`、デッドリーゲームは `JaggedAllianceDG_JP.zip`）の中身を、ゲームのフォルダ（`JA.EXE` または `DG.EXE` があるフォルダ）にそのまま展開します。
 2. ゲームのフォルダの中の `DOSBOX` フォルダに `winmm.dll` が増えれば完了です。
 3. いつもどおり GOG Galaxy やショートカットから起動します。
 
@@ -36,5 +37,5 @@ GOG.com で販売されている版を対象に、第1作から順に日本語�
 - 東雲フォント: パブリックドメインのフォントです。
 - 美咲フォント（Copyright (C) 2002-2021 Num Kadoma）、k8x12（Copyright (C) 2015-2021 Num Kadoma）: 自由に利用・複製・再配布できるフリーソフトウエアです。
 - BIZ UDPゴシック: SIL Open Font License 1.1 のフォントです。
-- Jagged Alliance のゲームの画像・文章の権利は原作の権利者にあります。
+- Jagged Alliance・Jagged Alliance: Deadly Games のゲームの画像・文章の権利は原作の権利者にあります。
 - `src/` の自作のプログラムは MIT ライセンスです（[LICENSE](LICENSE)）。
