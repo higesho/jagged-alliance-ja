@@ -12,7 +12,7 @@ GOG.com で販売されている版を対象に、第1作から順に日本語�
 
 | 作品 | 状態 | ダウンロード |
 |---|---|---|
-| ジャグド・アライアンス（Jagged Alliance） | 公開中 | [JaggedAlliance_JP.zip](https://github.com/higesho/jagged-alliance-ja/releases/tag/ja1-v1.0) |
+| ジャグド・アライアンス（Jagged Alliance） | 公開中 | [JaggedAlliance_JP.zip](https://github.com/higesho/jagged-alliance-ja/releases/tag/ja1-v1.1) |
 | ジャグド・アライアンス デッドリーゲーム（Jagged Alliance: Deadly Games） | 公開中 | [JaggedAllianceDG_JP.zip](https://github.com/higesho/jagged-alliance-ja/releases/tag/dg-v1.0) |
 
 ## 入れ方
