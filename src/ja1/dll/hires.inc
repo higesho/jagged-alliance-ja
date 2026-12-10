@@ -29,6 +29,12 @@ static uint8_t f_src[FH_MAX][FW_MAX];      /* この画面の元の行 */
 static uint8_t f_prev[FH_MAX][FW_MAX];     /* 前に目印を探した画面 */
 static uint8_t *f_out[FH_MAX];             /* 拡大後の行の先頭（この画面で描いた行だけ） */
 static uint8_t f_rows[FH_MAX];             /* 元の 1 行が拡大後の何行になったか */
+/* 裏の画面: DOSBox の拡大の書き出しを裏に向け、目印を東雲に替え終えてから表（本当の出力）へ写す。
+   表には生の目印が一度も載らないので、描いている途中の画面が見えてもちらつかない */
+static uint8_t *f_real[FH_MAX];            /* その行の表の先頭 */
+static uint8_t *g_back, *g_surf0;          /* 裏の画面と、この画面の表の 0 行目 */
+static size_t g_back_sz;
+static int g_back_pitch;
 static int f_W = 320, f_H = 200;
 static int o_unit, o_kx, o_ky = 2, o_tries;          /* 出力の 1 点のバイト数（4/2）、横の倍率。o_unit -1 = 使えない */
 static uint32_t hi_frames;
@@ -230,7 +236,8 @@ static void find_marks(void)
 static int m_x0, m_y0, m_x1, m_y1;
 static void mouse_rect(void)
 {
-    float fx = *(float*)A_MOUSE, fy = *(float*)(A_MOUSE + 4);
+    /* DOSBox の mouse: min_x, max_x, min_y, max_y（int16）, mickey_x, mickey_y, x, y（float）。位置は x, y（+8, +12） */
+    float fx = *(float*)(A_MOUSE + 8), fy = *(float*)(A_MOUSE + 12);
     int maxx = *(int16_t*)(A_MOUSE - 6), maxy = *(int16_t*)(A_MOUSE - 2), dx, dy, mx, my;
     m_x0 = m_y0 = m_x1 = m_y1 = 0;
     if (maxx < 8 || maxx > 4000 || maxy < 8 || maxy > 4000 || !(fx >= 0 && fx <= maxx + 2) || !(fy >= 0 && fy <= maxy + 2)) return;
@@ -293,6 +300,53 @@ static void hold_old(void)
     }
 }
 
+/* 前の画面が無いまま矢印が目印に重なったとき（画面が変わった時にもう矢印が字の上にある）、
+   同じ行で見つかった字から 6 点おきの位置を試し、矢印の外の点がすべて合い、
+   字の色の点が目印の点の外に無い字を当てる（いちばんよく合う字が 1 つに決まるときだけ） */
+static void guess_hidden(void)
+{
+    int i, n0 = pl_n, k;
+    if (m_x1 <= m_x0 || !g_code) return;
+    for (i = 0; i < n0 && pl_n < PL_MAX; i++) {
+        const Place *p = &pl[i];
+        if (p->held) continue;
+        for (k = -6; k <= 6 && pl_n < PL_MAX; k++) {
+            int x = p->x + 6 * k, y = p->y, j, g, best = -1, bs = -1000, tie = 0, any = 0, r, cc;
+            Place q;
+            if (!k || x < 0 || x + 7 > f_W || y + 6 > f_H) continue;
+            q.x = (int16_t)x; q.y = (int16_t)y;
+            if (!box_in_r(&q)) continue;
+            for (j = 0; j < pl_n; j++) if (pl[j].y == y && abs(pl[j].x - x) < 6) break;
+            if (j < pl_n) continue;
+            for (r = 0; r < 6; r++) for (cc = 0; cc < 6; cc++) if (f_src[y + r][x + cc] == p->c) any++;
+            if (any < 3) continue;
+            for (g = 0; g < g_nglyph; g++) {
+                const uint8_t *cd = g_code + g * 6;
+                int ok = 1, m = 0, u = 0, s;
+                for (r = 0; r < 6 && ok; r++)
+                    for (cc = 0; cc < 6; cc++) {
+                        int on = (cd[r] >> cc) & 1, px = f_src[y + r][x + cc];
+                        if (on) { if (px == p->c) m++; else if (in_r(x + cc, y + r)) u++; else { ok = 0; break; } }
+                        else if (px == p->c) { ok = 0; break; }
+                    }
+                if (!ok || m < 3) continue;
+                s = 2 * m - u;
+                if (s > bs) { bs = s; best = g; tie = 0; } else if (s == bs) tie = 1;
+            }
+            if (best < 0 || tie) continue;
+            q = *p; q.x = (int16_t)x; q.g = (int16_t)best; q.held = 1;
+            take_snap(&q, NULL);
+            {   /* 目印の点なのに字の色でない所は矢印の点: そこには描かない */
+                const uint8_t *cd = g_code + best * 6;
+                for (r = 0; r < 6; r++)
+                    for (cc = 0; cc < 6; cc++)
+                        if (((cd[r] >> cc) & 1) && f_src[y + r][x + cc] != p->c) q.bad |= 1ull << (r * 7 + cc);
+            }
+            pl[pl_n++] = q;
+        }
+    }
+}
+
 /* 影の色: 点の右隣（点でない所）で、いちばん多い字の色以外の色 */
 static void find_shadow(Place *p)
 {
@@ -342,14 +396,21 @@ static void erase_marks(const Place *p)
         for (cc = 0; cc < 7 && p->x + cc < f_W; cc++) {
             int y = p->y + r, x = p->x + cc, d, col = -1;
             if (!clean[y][x]) continue;
+            /* 隣の英字（字や影と同じ色）は地の色ではないので飛ばす。見つからなければ何色でも */
+#define HI_GROUND(v) ((v) != p->c && (v) != p->sh)
+            for (d = 1; d <= 12 && col < 0; d++) {
+                if (x - d >= 0 && !clean[y][x - d] && HI_GROUND(f_src[y][x - d])) col = f_src[y][x - d];
+                else if (x + d < f_W && !clean[y][x + d] && HI_GROUND(f_src[y][x + d])) col = f_src[y][x + d];
+            }
+            for (d = 1; d <= 8 && col < 0; d++) {
+                if (y - d >= 0 && !clean[y - d][x] && HI_GROUND(f_src[y - d][x])) col = f_src[y - d][x];
+                else if (y + d < f_H && !clean[y + d][x] && HI_GROUND(f_src[y + d][x])) col = f_src[y + d][x];
+            }
             for (d = 1; d <= 12 && col < 0; d++) {
                 if (x - d >= 0 && !clean[y][x - d]) col = f_src[y][x - d];
                 else if (x + d < f_W && !clean[y][x + d]) col = f_src[y][x + d];
             }
-            for (d = 1; d <= 8 && col < 0; d++) {
-                if (y - d >= 0 && !clean[y - d][x]) col = f_src[y - d][x];
-                else if (y + d < f_H && !clean[y + d][x]) col = f_src[y + d][x];
-            }
+#undef HI_GROUND
             out_block(x, y, lut((uint8_t)(col < 0 ? 0 : col)));
         }
 }
@@ -402,6 +463,7 @@ static void hi_frame_end(void)
             if (o && box_in_r(&pl[i])) pl[i].sh = o->sh;     /* 矢印の近くでは影の色を引き継ぐ */
         }
         hold_old();
+        guess_hidden();
         memcpy(f_prev, f_src, sizeof f_src[0] * f_H);
     }
     for (i = 0; i < pl_n; i++) mark_clean(&pl[i], 1);
@@ -447,16 +509,68 @@ static void force_normal_scaler(void)
    出力は元の 1 点が kx 点。ゲームの 1 点は出力の sx*kx 点（o_kx） */
 static int g_sx = 1, g_sy = 1;
 static uint32_t g_mode_key;
+/* 裏の画面の中の、表の p にあたる所（裏が使えなければ NULL） */
+static uint8_t *back_of(uint8_t *p, int pitch)
+{
+    size_t off;
+    if (!g_back || !g_surf0 || p < g_surf0 || pitch != g_back_pitch) return NULL;
+    off = (size_t)(p - g_surf0);
+    if (off + (size_t)pitch * 8 > g_back_sz) return NULL;
+    return g_back + off;
+}
+/* 目印を探さない行は、書いたらすぐ表へ写す */
+static void flush_line(const uint8_t *b, uint8_t *real, const uint8_t *bafter)
+{
+    if (bafter > b) memcpy(real, b, (size_t)(bafter - b));
+}
+/* この画面で書いた行を裏から表へ写す */
+static void flush_back(void)
+{
+    int y, j, pitch = g_back_pitch;
+    for (y = 0; y < FH_MAX; y++) {
+        if (!f_real[y] || !f_out[y]) continue;
+        for (j = 0; j < f_rows[y]; j++) memcpy(f_real[y] + j * pitch, f_out[y] + j * pitch, (size_t)pitch);
+        f_real[y] = NULL;
+    }
+}
+
 static void __cdecl my_drawline(const uint8_t *src)
 {
-    uint8_t *before = *(uint8_t**)A_OUT_WRITE, *after;
+    uint8_t *before = *(uint8_t**)A_OUT_WRITE, *after, *bb = NULL;
     uint32_t line = *(uint32_t*)A_LINES_DONE, total = *(uint32_t*)(A_LINES_DONE - 8);
-    int pitch;
-    (*(DrawLine_t*)A_RENDER_LINE)(src);
-    if (!g_hi || !src || line >= FH_MAX) return;
+    int pitch = *(int*)A_OUT_PITCH;
+    if (g_hi && src && line < FH_MAX) {
+        __try {
+            if (line == 0) {
+                size_t need;
+                flush_back();                              /* 前の画面が途中で終わっていたら、その分を先に写す */
+                memset(f_real, 0, sizeof f_real);
+                g_surf0 = before;
+                need = pitch > 0 ? (size_t)pitch * (total ? total : 200) * 4 + (size_t)pitch * 16 : 0;
+                if (pitch > 0 && (need > g_back_sz || pitch != g_back_pitch)) {
+                    if (g_back) VirtualFree(g_back, 0, MEM_RELEASE);
+                    g_back = (uint8_t*)VirtualAlloc(NULL, need, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                    g_back_sz = g_back ? need : 0; g_back_pitch = pitch;
+                    dbg("hires: back buffer %u bytes (pitch %d)\n", (unsigned)g_back_sz, pitch);
+                }
+            }
+            if (before) bb = back_of(before, pitch);
+        } __except (EXCEPTION_EXECUTE_HANDLER) { bb = NULL; }
+    }
+    if (bb) {
+        *(uint8_t**)A_OUT_WRITE = bb;
+        (*(DrawLine_t*)A_RENDER_LINE)(src);
+        after = *(uint8_t**)A_OUT_WRITE;
+        *(uint8_t**)A_OUT_WRITE = before + (after - bb);   /* 表の書き出し位置も同じだけ進める */
+        after = bb + (after - bb);
+    } else {
+        (*(DrawLine_t*)A_RENDER_LINE)(src);
+        after = *(uint8_t**)A_OUT_WRITE;
+    }
+    if (!g_hi || !src || line >= FH_MAX) { if (bb) flush_line(bb, before, after); return; }
     __try {
         int gy, sw = *(int*)(A_SRC_W - 8), x;
-        after = *(uint8_t**)A_OUT_WRITE; pitch = *(int*)A_OUT_PITCH;
+        uint8_t *wbefore = bb ? bb : before;               /* 書いた所（裏があれば裏） */
         if (line == 0) {
             int sh = *(int*)A_SRC_W, bpp = *(int*)(A_SRC_W + 4);
             uint32_t key = (uint32_t)sw * 7919u ^ (uint32_t)sh * 31u ^ total * 131u ^ (uint32_t)bpp ^ ((uint32_t)*(uint16_t*)(A_SRC_W + 8) << 20);
@@ -472,23 +586,26 @@ static void __cdecl my_drawline(const uint8_t *src)
                 dbg("hires: mode src %dx%d bpp %d dbl %04x lines %u -> game %dx%d (x%d y%d)\n", sw, sh, bpp, *(uint16_t*)(A_SRC_W + 8), total, f_W, f_H, g_sx, g_sy);
             }
         }
-        if (total < 64 || total > FH_MAX) return;
+        if (total < 64 || total > FH_MAX) { if (bb) flush_line(bb, before, after); return; }
         gy = (int)line / g_sy;
-        if (gy >= f_H) return;
+        if (gy >= f_H) { if (bb) flush_line(bb, before, after); return; }
         if ((int)line % g_sy == 0) {
             if (g_sx == 1) memcpy(f_src[gy], src, f_W);
             else for (x = 0; x < f_W; x++) f_src[gy][x] = src[x * g_sx];
         }
-        if (pitch > 0 && after > before && before) {
-            int n = (int)((after - before) / pitch);
-            if (n >= 1 && n <= 8) {
-                if (!f_out[gy]) f_out[gy] = before;
+        if (bb && !(pitch > 0 && after > wbefore)) flush_line(bb, before, after);
+        if (pitch > 0 && after > wbefore && wbefore) {
+            int n = (int)((after - wbefore) / pitch);
+            if (n < 1 || n > 8) { if (bb) flush_line(bb, before, after); }
+            else {
+                if (!f_out[gy]) { f_out[gy] = wbefore; f_real[gy] = bb ? before : NULL; }
+                else if (bb && f_real[gy] && before != f_real[gy] + (wbefore - f_out[gy])) flush_line(bb, before, after);
                 f_rows[gy] = (uint8_t)(f_rows[gy] + n);
                 o_ky = n * g_sy;
                 if (!o_unit && sw <= FW_MAX * 2) {
                     {
                         int size = *(int*)A_SCALE_SIZE, dw = *(uint8_t*)(A_SRC_W + 8), dh = *(uint8_t*)(A_SRC_W + 9);
-                        detect_out(src, before, sw, dw && dh ? (size >= 1 && size <= 4 ? size : 1) : dw ? 2 : 1);
+                        detect_out(src, wbefore, sw, dw && dh ? (size >= 1 && size <= 4 ? size : 1) : dw ? 2 : 1);
                     }
                     if (o_unit > 0) {
                         o_kx = o_kxs * g_sx;
@@ -498,6 +615,7 @@ static void __cdecl my_drawline(const uint8_t *src)
                 }
             }
         }
+        if (line + 1 >= total && !g_jp_drawn) flush_back();
         if (line + 1 >= total && g_jp_drawn) {
 #ifdef JAJP_TEST
             static LARGE_INTEGER fq; static double tsum, tmax; static int tn;
@@ -505,6 +623,7 @@ static void __cdecl my_drawline(const uint8_t *src)
             QueryPerformanceCounter(&t0);
 #endif
             hi_frame_end();
+            flush_back();                                  /* 替え終えた画面を表へ */
             *(volatile uint8_t*)A_CLEARCACHE = 1;
 #ifdef JAJP_TEST
             QueryPerformanceCounter(&t1);
@@ -513,7 +632,7 @@ static void __cdecl my_drawline(const uint8_t *src)
             if (++tn == 512) { dbg("hires: time avg %.3f ms max %.3f ms (%d glyphs, %d colors)\n", tsum / tn, tmax, pl_n, col_n); tsum = tmax = 0; tn = 0; }
 #endif
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) { hi_off(); dbg("hires: exception, disabled\n"); }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { flush_back(); hi_off(); dbg("hires: exception, disabled\n"); }
 }
 
 /* .text の call [RENDER_DrawLine] を全部 my_drawline の呼び出しにする */
